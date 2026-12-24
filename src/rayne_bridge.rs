@@ -104,7 +104,39 @@ fn now_iso_utc() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    format!("{secs}")
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil_from_days algorithm (UTC Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn pdftotext_available() -> bool {
+    ProcessCommand::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_ok()
+}
+
+fn sanitize_terminal_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .chars()
+        .take(300)
+        .collect()
 }
 
 pub fn config_dir() -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
@@ -204,8 +236,17 @@ pub fn resolve_safe_file_path(
         return Err("relativePath must be a non-empty relative path".into());
     }
     for comp in rel.components() {
-        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-            return Err("Path traversal blocked: parent/root component not allowed".into());
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Path traversal blocked: parent/root component not allowed".into());
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.starts_with('.') || is_skip_dir(&s) {
+                    return Err("Access blocked: hidden/system path segment not allowed".into());
+                }
+            }
+            Component::CurDir => {}
         }
     }
     let root_real = fs::canonicalize(&folder.path)?;
@@ -213,6 +254,14 @@ pub fn resolve_safe_file_path(
     let stripped = target_real
         .strip_prefix(&root_real)
         .map_err(|_| "Path traversal blocked: target escapes approved folder")?;
+    for comp in stripped.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if s.starts_with('.') || is_skip_dir(&s) {
+                return Err("Access blocked: resolved target enters hidden/system path".into());
+            }
+        }
+    }
     let safe_rel = stripped.to_string_lossy().replace('\\', "/");
     Ok((folder, target_real, safe_rel))
 }
@@ -446,9 +495,14 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
         }
     }
 
+    let max_scan_reached = scanned_files >= MAX_SCAN;
+    let truncated = max_scan_reached || matches.len() >= max_results;
     Ok(json!({
         "matches": matches,
         "scannedFiles": scanned_files,
+        "truncated": truncated,
+        "maxScanReached": max_scan_reached,
+        "pdftotextAvailable": pdftotext_available(),
         "engine": "deskdive-rust",
     }))
 }
@@ -484,32 +538,51 @@ pub fn preview_local_file(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
     }))
 }
 
+enum ConfirmOutcome {
+    Approved,
+    Declined,
+    NonInteractive,
+}
+
 fn confirm_local_upload(
+    app_url: &str,
     file_name: &str,
     relative_path: &str,
     size_bytes: u64,
     reason: &str,
     rfi_id: Option<&str>,
     auto_confirm: bool,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> Result<ConfirmOutcome, Box<dyn Error + Send + Sync>> {
     if auto_confirm {
-        return Ok(true);
+        return Ok(ConfirmOutcome::Approved);
     }
+    let safe_file = sanitize_terminal_text(file_name);
+    let safe_path = sanitize_terminal_text(relative_path);
+    let safe_reason = sanitize_terminal_text(reason);
+    let safe_url = sanitize_terminal_text(app_url);
     println!("\n========================================================");
     println!("  DESKDIVE / RAYNE — LOCAL UPLOAD CONFIRMATION REQUIRED");
     println!("========================================================");
-    println!("  File:   {file_name} ({size_bytes} bytes)");
-    println!("  Path:   {relative_path}");
+    println!("  Target: {safe_url}");
+    println!("  File:   {safe_file} ({size_bytes} bytes)");
+    println!("  Path:   {safe_path}");
     if let Some(rfi) = rfi_id {
-        println!("  RFI:    {rfi}");
+        println!("  RFI:    {}", sanitize_terminal_text(rfi));
     }
-    println!("  Reason: {reason}");
+    println!("  Reason: {safe_reason}");
     print!("\n  Approve upload to workspace Vault? [y/N]: ");
     io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    let read_bytes = io::stdin().read_line(&mut line)?;
+    if read_bytes == 0 {
+        return Ok(ConfirmOutcome::NonInteractive);
+    }
     let ans = line.trim().to_ascii_lowercase();
-    Ok(ans == "y" || ans == "yes")
+    if ans == "y" || ans == "yes" {
+        Ok(ConfirmOutcome::Approved)
+    } else {
+        Ok(ConfirmOutcome::Declined)
+    }
 }
 
 async fn propose_local_upload(
@@ -542,23 +615,34 @@ async fn propose_local_upload(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "upload.bin".to_string());
 
-    let approved = confirm_local_upload(
+    match confirm_local_upload(
+        &conn.app_url,
         &file_name,
         &safe_rel,
         meta.len(),
         reason,
         target_rfi_id,
         auto_confirm,
-    )?;
-    if !approved {
-        return Ok(json!({
-            "approved": false,
-            "status": "declined_by_user",
-            "fileName": file_name,
-        }));
+    )? {
+        ConfirmOutcome::Approved => {}
+        ConfirmOutcome::Declined => {
+            return Ok(json!({
+                "approved": false,
+                "status": "declined_by_user",
+                "fileName": file_name,
+            }));
+        }
+        ConfirmOutcome::NonInteractive => {
+            return Ok(json!({
+                "approved": false,
+                "status": "non_interactive_stdin",
+                "fileName": file_name,
+            }));
+        }
     }
 
     let bytes = fs::read(&target_real)?;
+    let byte_len = bytes.len() as u64;
     let part = multipart::Part::bytes(bytes).file_name(file_name.clone());
     let mut form = multipart::Form::new()
         .part("file", part)
@@ -578,21 +662,29 @@ async fn propose_local_upload(
     );
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(180))
         .bearer_auth(&conn.device_token)
         .multipart(form)
         .send()
         .await?;
     let status = resp.status();
-    let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let raw_body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("Upload failed ({status}): {data}").into());
+        return Err(format!("Upload failed ({status}): {raw_body}").into());
     }
+    let data: Value = serde_json::from_str(&raw_body)
+        .map_err(|e| format!("Invalid JSON upload receipt from server: {e}"))?;
+    let vault_item_id = data
+        .get("vaultItemId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Upload succeeded without authoritative vaultItemId receipt")?;
     Ok(json!({
         "approved": true,
         "status": "uploaded",
-        "vaultItemId": data.get("vaultItemId").cloned().unwrap_or(Value::Null),
+        "vaultItemId": vault_item_id,
         "fileName": data.get("fileName").and_then(Value::as_str).unwrap_or(&file_name),
-        "bytes": meta.len(),
+        "bytes": byte_len,
         "engine": "deskdive-rust",
     }))
 }
@@ -651,12 +743,17 @@ async fn poll_connection_once(
         Err(err) => json!({ "ok": false, "result": Value::Null, "error": err.to_string() }),
     };
 
-    let _ = client
+    let result_resp = client
         .post(format!("{base}/api/companion/jobs/{}/result", job.id))
         .bearer_auth(&conn.device_token)
         .json(&payload)
         .send()
         .await?;
+    if !result_resp.status().is_success() {
+        let st = result_resp.status();
+        let body = result_resp.text().await.unwrap_or_default();
+        return Err(format!("Server rejected job result for {} ({st}): {body}", job.id).into());
+    }
 
     Ok(true)
 }
@@ -768,6 +865,7 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                     "pairedAt": c.paired_at,
                 })).collect::<Vec<_>>(),
                 "deskdiveAvailable": true,
+                "pdftotextAvailable": pdftotext_available(),
             }))
         }
     }
@@ -819,8 +917,14 @@ mod tests {
         .unwrap();
         assert!(prev["textPreview"].as_str().unwrap().contains("$5,900,000"));
 
-        // 3. Traversal blocked
+        // 3. Traversal and hidden dotfile paths blocked
+        fs::create_dir_all(approved.path().join(".rayne-companion")).unwrap();
+        fs::write(approved.path().join(".rayne-companion/config.json"), "{}").unwrap();
         assert!(resolve_safe_file_path(&cfg, "fld-test", "../payroll.txt").is_err());
         assert!(resolve_safe_file_path(&cfg, "fld-test", "/etc/passwd").is_err());
+        assert!(resolve_safe_file_path(&cfg, "fld-test", ".rayne-companion/config.json").is_err());
+        assert!(res["truncated"].is_boolean());
+        assert!(res["pdftotextAvailable"].is_boolean());
+        assert!(now_iso_utc().ends_with('Z'));
     }
 }
