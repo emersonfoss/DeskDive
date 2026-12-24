@@ -899,6 +899,11 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             )?;
             return Ok(());
         }
+        Some(Command::Rayne(action)) => {
+            let value = deskdive::rayne_bridge::dispatch(action).await?;
+            print_result_localized(&value, cli.json, output_locale(&cli))?;
+            return Ok(());
+        }
         command => cli.command = command,
     }
     if let Some(Command::Doctor { auth, all_routes }) = cli.command {

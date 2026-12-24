@@ -118,6 +118,9 @@ pub enum Command {
         #[arg(long)]
         host_config: Option<PathBuf>,
     },
+    /// Connect DeskDive to Rayne 2.0 and War Room (local folder search + RFI upload bridge).
+    #[command(subcommand)]
+    Rayne(crate::rayne_bridge::RayneCommand),
     /// Summarize token usage and cost.
     Usage {
         #[arg(long, default_value_t = 1)]
