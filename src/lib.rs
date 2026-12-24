@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod mcp;
 pub mod models;
 pub mod overlay;
+pub mod rayne_bridge;
 pub mod recording;
 #[cfg(target_os = "linux")]
 pub mod session;
