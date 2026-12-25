@@ -63,6 +63,17 @@ pub enum RayneCommand {
         /// Base URL of the workspace to unpair.
         app_url: String,
     },
+    /// Open a native OS folder picker dialog and approve the selected folder.
+    PickFolder {
+        /// Optional human-readable label (defaults to folder name).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Handle a `deskdive://pair?appUrl=...&code=...` deep-link with local confirmation.
+    OpenUrl {
+        /// Full `deskdive://` URL delivered by the OS.
+        url: String,
+    },
 }
 
 const KEYCHAIN_SERVICE: &str = "com.emersonfoss.deskdive.rayne";
@@ -1259,6 +1270,152 @@ async fn poll_connection_once(
     Ok(true)
 }
 
+pub fn parse_deeplink_pair_url(raw: &str) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid deskdive URL: {e}"))?;
+    if parsed.scheme() != "deskdive" {
+        return Err(format!("Unsupported URL scheme: {}", parsed.scheme()).into());
+    }
+    if parsed.host_str() != Some("pair") {
+        return Err(format!("Unsupported deskdive action: {:?}", parsed.host_str()).into());
+    }
+    let mut app_url: Option<String> = None;
+    let mut code: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "appUrl" | "app_url" | "url" => app_url = Some(v.into_owned()),
+            "code" => code = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let app_url = app_url.ok_or("Missing appUrl parameter in deskdive://pair link")?;
+    let parsed_app =
+        url::Url::parse(app_url.trim()).map_err(|e| format!("Invalid appUrl in link: {e}"))?;
+    let is_local = matches!(parsed_app.host_str(), Some("localhost" | "127.0.0.1"));
+    if parsed_app.scheme() != "https" && !(parsed_app.scheme() == "http" && is_local) {
+        return Err("appUrl must use https:// (or http://localhost for local dev)".into());
+    }
+    let code = code
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| (4..=12).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .ok_or("Invalid or missing pairing code in deskdive://pair link")?;
+    Ok((app_url.trim_end_matches('/').to_string(), code))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_native() -> Result<Option<PathBuf>, Box<dyn Error + Send + Sync>> {
+    let out = ProcessCommand::new("osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose folder with prompt \"Select a folder to share read-only with War Room / Rayne 2.0\")",
+        ])
+        .output()?;
+    if out.status.success() {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Ok(Some(PathBuf::from(p)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_native() -> Result<Option<PathBuf>, Box<dyn Error + Send + Sync>> {
+    let script = r#"Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select a folder to share read-only with War Room / Rayne 2.0'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"#;
+    let out = ProcessCommand::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()?;
+    if out.status.success() {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Ok(Some(PathBuf::from(p)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn pick_folder_native() -> Result<Option<PathBuf>, Box<dyn Error + Send + Sync>> {
+    Err("Native folder picker is supported on macOS and Windows; use `deskdive rayne add-folder <path>` on Linux.".into())
+}
+
+async fn pair_workspace(
+    client: &reqwest::Client,
+    app_url: &str,
+    code: &str,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    let mut cfg = load_config()?;
+    let base = app_url.trim_end_matches('/').to_string();
+    let folders: Vec<Value> = cfg
+        .approved_folders
+        .iter()
+        .map(|f| json!({ "id": f.id, "label": f.label }))
+        .collect();
+    let resp = client
+        .post(format!("{base}/api/companion/pair"))
+        .json(&json!({
+            "action": "exchange",
+            "code": code.trim().to_ascii_uppercase(),
+            "deviceName": hostname_str(),
+            "platform": format!("rust-{}", std::env::consts::OS),
+            "folders": folders,
+            "deskdiveAvailable": true,
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        return Err(format!("Pairing failed ({status}): {data}").into());
+    }
+    let device_id = data["deviceId"]
+        .as_str()
+        .ok_or("Missing deviceId in pair response")?
+        .to_string();
+    let device_token = data["deviceToken"]
+        .as_str()
+        .ok_or("Missing deviceToken in pair response")?
+        .to_string();
+    let user_email = data["userEmail"].as_str().map(String::from);
+    let firm_name = data["firmName"].as_str().map(String::from);
+    let project_id = data["projectId"].as_str().map(String::from);
+
+    let custody = store_device_token(&base, &device_id, &device_token)?;
+    for old in cfg
+        .connections
+        .iter()
+        .filter(|c| c.app_url.trim_end_matches('/') == base)
+    {
+        if old.device_id != device_id {
+            delete_device_token(&old.app_url, &old.device_id);
+        }
+    }
+    cfg.connections
+        .retain(|c| c.app_url.trim_end_matches('/') != base);
+    cfg.connections.push(CompanionConnection {
+        app_url: base.clone(),
+        device_id: device_id.clone(),
+        device_token: None,
+        token_custody: Some(custody.to_string()),
+        user_email: user_email.clone(),
+        firm_name: firm_name.clone(),
+        project_id: project_id.clone(),
+        paired_at: now_iso_utc(),
+    });
+    save_config(&cfg)?;
+    Ok(json!({
+        "paired": true,
+        "appUrl": base,
+        "deviceId": device_id,
+        "userEmail": user_email,
+        "firmName": firm_name,
+        "projectId": project_id,
+        "tokenCustody": custody,
+        "deskdiveAvailable": true,
+        "nativePdfExtractor": true,
+        "engine": "deskdive-rust",
+    }))
+}
+
 pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let mut default_headers = reqwest::header::HeaderMap::new();
     default_headers.insert(
@@ -1276,73 +1433,42 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
             let entry = add_approved_folder(&path, label)?;
             Ok(serde_json::to_value(entry)?)
         }
-        RayneCommand::Pair { app_url, code } => {
-            let mut cfg = load_config()?;
-            let base = app_url.trim_end_matches('/').to_string();
-            let folders: Vec<Value> = cfg
-                .approved_folders
-                .iter()
-                .map(|f| json!({ "id": f.id, "label": f.label }))
-                .collect();
-            let resp = client
-                .post(format!("{base}/api/companion/pair"))
-                .json(&json!({
-                    "action": "exchange",
-                    "code": code.trim().to_ascii_uppercase(),
-                    "deviceName": hostname_str(),
-                    "platform": format!("rust-{}", std::env::consts::OS),
-                    "folders": folders,
-                    "deskdiveAvailable": true,
-                }))
-                .send()
-                .await?;
-            let status = resp.status();
-            let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if !status.is_success() {
-                return Err(format!("Pairing failed ({status}): {data}").into());
+        RayneCommand::Pair { app_url, code } => pair_workspace(&client, &app_url, &code).await,
+        RayneCommand::PickFolder { label } => {
+            if let Some(dir) = pick_folder_native()? {
+                let entry = add_approved_folder(&dir, label)?;
+                Ok(serde_json::to_value(entry)?)
+            } else {
+                Ok(json!({ "cancelled": true }))
             }
-            let device_id = data["deviceId"]
-                .as_str()
-                .ok_or("Missing deviceId in pair response")?
-                .to_string();
-            let device_token = data["deviceToken"]
-                .as_str()
-                .ok_or("Missing deviceToken in pair response")?
-                .to_string();
-            let user_email = data["userEmail"].as_str().map(String::from);
-            let firm_name = data["firmName"].as_str().map(String::from);
-            let project_id = data["projectId"].as_str().map(String::from);
-
-            let custody = store_device_token(&base, &device_id, &device_token)?;
-            for old in cfg.connections.iter().filter(|c| c.app_url == base) {
-                if old.device_id != device_id {
-                    delete_device_token(&old.app_url, &old.device_id);
+        }
+        RayneCommand::OpenUrl { url } => {
+            let (app_url, code) = parse_deeplink_pair_url(&url)?;
+            let safe_url = sanitize_terminal_text(&app_url);
+            let msg = format!(
+                "Pair DeskDive on this computer with:\n\n{safe_url}\n\nPairing code: {code}\n\nOnly approve if you initiated this pairing inside War Room or Rayne 2.0."
+            );
+            let approved = match try_native_gui_confirm("DeskDive — Confirm Workspace Pairing", &msg) {
+                Some(ConfirmOutcome::Approved) => true,
+                Some(_) => false,
+                None => {
+                    println!("{msg}\nApprove pairing? [y/N]: ");
+                    let mut line = String::new();
+                    let n = io::stdin().read_line(&mut line)?;
+                    n > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
                 }
+            };
+            if !approved {
+                return Ok(json!({ "paired": false, "status": "declined_by_user", "appUrl": app_url }));
             }
-            cfg.connections.retain(|c| c.app_url != base);
-            cfg.connections.push(CompanionConnection {
-                app_url: base.clone(),
-                device_id: device_id.clone(),
-                device_token: None,
-                token_custody: Some(custody.to_string()),
-                user_email: user_email.clone(),
-                firm_name: firm_name.clone(),
-                project_id: project_id.clone(),
-                paired_at: now_iso_utc(),
-            });
-            save_config(&cfg)?;
-            Ok(json!({
-                "paired": true,
-                "appUrl": base,
-                "deviceId": device_id,
-                "userEmail": user_email,
-                "firmName": firm_name,
-                "projectId": project_id,
-                "tokenCustody": custody,
-                "deskdiveAvailable": true,
-                "nativePdfExtractor": true,
-                "engine": "deskdive-rust",
-            }))
+            // If user hasn't picked any folder yet, open native folder picker first so they never hit "0 folders"
+            let cfg_before = load_config()?;
+            if cfg_before.approved_folders.is_empty()
+                && let Ok(Some(dir)) = pick_folder_native()
+            {
+                let _ = add_approved_folder(&dir, None);
+            }
+            pair_workspace(&client, &app_url, &code).await
         }
         #[cfg(debug_assertions)]
         RayneCommand::Start {
@@ -1591,5 +1717,25 @@ mod tests {
         delete_device_token("https://example.invalid", "cmp-dev-legacy1");
         assert!(resolve_bearer_token(&cfg.connections[0]).is_err());
         unsafe { std::env::remove_var("RAYNE_COMPANION_HOME") };
+    }
+
+    #[test]
+    fn parse_deeplink_pair_url_validation() {
+        let (url, code) = parse_deeplink_pair_url(
+            "deskdive://pair?appUrl=https%3A%2F%2Fapp.raynelaw.io%2F&code=ab12cd",
+        )
+        .unwrap();
+        assert_eq!(url, "https://app.raynelaw.io");
+        assert_eq!(code, "AB12CD");
+
+        // Localhost HTTP allowed for dev
+        assert!(parse_deeplink_pair_url("deskdive://pair?appUrl=http%3A%2F%2Flocalhost%3A3000&code=XYZ789").is_ok());
+        // Plain HTTP remote rejected
+        assert!(parse_deeplink_pair_url("deskdive://pair?appUrl=http%3A%2F%2Fevil.example&code=XYZ789").is_err());
+        // Wrong scheme or action rejected
+        assert!(parse_deeplink_pair_url("javascript:alert(1)").is_err());
+        assert!(parse_deeplink_pair_url("deskdive://exec?appUrl=https://app.raynelaw.io&code=XYZ789").is_err());
+        // Bad code rejected
+        assert!(parse_deeplink_pair_url("deskdive://pair?appUrl=https://app.raynelaw.io&code=a").is_err());
     }
 }
