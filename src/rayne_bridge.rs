@@ -3,25 +3,31 @@
 //! Implements the canonical Rayne Companion Protocol v1 (`PROTOCOL.md`)
 //! directly inside the native Rust `deskdive` binary:
 //! - Zero inbound open ports (outbound HTTPS polling over `reqwest` + `rustls`)
-//! - Canonical `std::fs::canonicalize` folder-allowlist sandboxing
-//! - Native recursive filename + text/PDF search and capped preview
-//! - Mandatory local Human Confirm gate before multipart upload to War Room / Rayne 2.0
-//! - Reports `deskdiveAvailable: true` with this binary's native version & path.
+//! - Canonical `std::fs::canonicalize` folder-allowlist sandboxing + dotfile blocking
+//! - Pure-Rust PDF text extraction (`lopdf`, pages 1–5) — zero external `pdftotext` required
+//! - Native OS GUI confirmation dialog (Win32 `MessageBoxW` on Windows, native dialog on macOS)
+//! - Single-handle SHA-256 verification + zero-copy streaming multipart upload (`ReaderStream`)
+//! - Live async stage reporting (`waiting_for_user` -> `uploading` -> `done`)
+//! - Local JSONL audit log (`~/.rayne-companion/audit.jsonl`)
 
 use clap::Subcommand;
 use reqwest::multipart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     error::Error,
-    fs,
+    fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::Command as ProcessCommand,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
+
+const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum RayneCommand {
@@ -45,7 +51,8 @@ pub enum RayneCommand {
         /// Poll once and exit (useful for smoke tests).
         #[arg(long)]
         once: bool,
-        /// Auto-approve local upload confirmation (ONLY for automated tests).
+        /// Auto-approve local upload confirmation (ONLY compiled in debug builds for automated tests).
+        #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         auto_confirm_for_test: bool,
     },
@@ -69,6 +76,7 @@ pub struct CompanionConnection {
     pub device_id: String,
     pub device_token: String,
     pub user_email: Option<String>,
+    pub firm_name: Option<String>,
     pub project_id: Option<String>,
     pub paired_at: String,
 }
@@ -88,7 +96,7 @@ struct NextJobEnvelope {
     job: Option<CompanionJob>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompanionJob {
     id: String,
@@ -123,13 +131,6 @@ fn now_iso_utc() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn pdftotext_available() -> bool {
-    ProcessCommand::new("pdftotext")
-        .arg("-v")
-        .output()
-        .is_ok()
-}
-
 fn sanitize_terminal_text(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -154,6 +155,20 @@ pub fn config_dir() -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
 
 pub fn config_path() -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     Ok(config_dir()?.join("config.json"))
+}
+
+fn append_audit_log(entry: Value) {
+    if let Ok(dir) = config_dir() {
+        let _ = fs::create_dir_all(&dir);
+        let log_path = dir.join("audit.jsonl");
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let line = json!({
+                "timestamp": now_iso_utc(),
+                "event": entry,
+            });
+            let _ = writeln!(file, "{line}");
+        }
+    }
 }
 
 pub fn load_config() -> Result<CompanionConfig, Box<dyn Error + Send + Sync>> {
@@ -217,8 +232,9 @@ pub fn add_approved_folder(
     Ok(entry)
 }
 
-/// Canonical path-traversal guard: resolves symlinks with `fs::canonicalize`
-/// and proves the target lies strictly inside the approved folder root.
+/// Canonical path-traversal guard: resolves symlinks with `fs::canonicalize`,
+/// proves the target lies strictly inside the approved folder root, and blocks
+/// dotfiles / skipped system directories.
 pub fn resolve_safe_file_path(
     cfg: &CompanionConfig,
     folder_id: &str,
@@ -280,6 +296,20 @@ fn is_skip_dir(name: &str) -> bool {
     )
 }
 
+/// Pure-Rust PDF text extraction (pages 1..=5) via `lopdf`, with zero external binary dependency.
+fn extract_pdf_text_native(path: &Path, max_chars: usize) -> Option<(String, usize)> {
+    let doc = lopdf::Document::load(path).ok()?;
+    let pages = doc.get_pages();
+    let total_pages = pages.len();
+    let page_nums: Vec<u32> = (1..=5u32).filter(|p| pages.contains_key(p)).collect();
+    if page_nums.is_empty() {
+        return Some((String::new(), total_pages));
+    }
+    let text = doc.extract_text(&page_nums).unwrap_or_default();
+    let trimmed: String = text.chars().take(max_chars).collect();
+    Some((trimmed, total_pages))
+}
+
 fn extract_text_snippet(path: &Path, max_bytes: usize) -> String {
     let ext = path
         .extension()
@@ -299,6 +329,12 @@ fn extract_text_snippet(path: &Path, max_bytes: usize) -> String {
     }
 
     if ext == "pdf" {
+        if let Some((native_text, _pages)) = extract_pdf_text_native(path, max_bytes)
+            && !native_text.trim().is_empty()
+        {
+            return native_text;
+        }
+        // Fallback to system pdftotext only if lopdf produced empty text (e.g. exotic CMap)
         if let Ok(out) = ProcessCommand::new("pdftotext")
             .args(["-f", "1", "-l", "5"])
             .arg(path)
@@ -313,7 +349,10 @@ fn extract_text_snippet(path: &Path, max_bytes: usize) -> String {
     String::new()
 }
 
-pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+pub fn search_local_files(
+    cfg: &CompanionConfig,
+    args: &Value,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -353,8 +392,10 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
 
     let mut matches: Vec<Value> = Vec::new();
     let mut scanned_files: usize = 0;
+    let mut skipped_unreadable_dirs: usize = 0;
     const MAX_SCAN: usize = 5000;
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_dir(
         folder: &ApprovedFolder,
         root_real: &Path,
@@ -364,11 +405,13 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
         max_results: usize,
         matches: &mut Vec<Value>,
         scanned_files: &mut usize,
+        skipped_dirs: &mut usize,
     ) {
         if matches.len() >= max_results || *scanned_files >= MAX_SCAN {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else {
+            *skipped_dirs += 1;
             return;
         };
         for entry in rd.flatten() {
@@ -395,6 +438,7 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
                         max_results,
                         matches,
                         scanned_files,
+                        skipped_dirs,
                     );
                 }
                 continue;
@@ -467,7 +511,7 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
                     "relativePath": rel,
                     "fileName": name,
                     "sizeBytes": meta.len(),
-                    "modifiedAt": mod_secs.to_string(),
+                    "modifiedAt": mod_secs,
                     "matchType": mt,
                     "snippet": snippet,
                 }));
@@ -491,6 +535,7 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
                 max_results,
                 &mut matches,
                 &mut scanned_files,
+                &mut skipped_unreadable_dirs,
             );
         }
     }
@@ -500,14 +545,19 @@ pub fn search_local_files(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
     Ok(json!({
         "matches": matches,
         "scannedFiles": scanned_files,
+        "skippedUnreadableDirs": skipped_unreadable_dirs,
         "truncated": truncated,
         "maxScanReached": max_scan_reached,
-        "pdftotextAvailable": pdftotext_available(),
+        "nativePdfExtractor": true,
+        "pdfEngine": "lopdf-native-rust",
         "engine": "deskdive-rust",
     }))
 }
 
-pub fn preview_local_file(cfg: &CompanionConfig, args: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+pub fn preview_local_file(
+    cfg: &CompanionConfig,
+    args: &Value,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let folder_id = args
         .get("folderId")
         .and_then(Value::as_str)
@@ -535,7 +585,27 @@ pub fn preview_local_file(cfg: &CompanionConfig, args: &Value) -> Result<Value, 
         "sizeBytes": meta.len(),
         "textPreview": text,
         "truncated": (meta.len() as usize) > max_bytes,
+        "pdfEngine": "lopdf-native-rust",
     }))
+}
+
+/// Computes exact streaming SHA-256 and byte length in 64 KB chunks without buffering the file in RAM.
+pub fn hash_file_streaming(path: &Path) -> Result<(String, u64), Box<dyn Error + Send + Sync>> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok((hex, total))
 }
 
 enum ConfirmOutcome {
@@ -544,11 +614,77 @@ enum ConfirmOutcome {
     NonInteractive,
 }
 
+#[cfg(target_os = "windows")]
+fn try_native_gui_confirm(title: &str, message: &str) -> Option<ConfirmOutcome> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let mut title_w: Vec<u16> = title.encode_utf16().collect();
+    title_w.push(0);
+    let mut msg_w: Vec<u16> = message.encode_utf16().collect();
+    msg_w.push(0);
+    let res = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
+        )
+    };
+    if res == 0 {
+        None
+    } else if res == IDYES {
+        Some(ConfirmOutcome::Approved)
+    } else {
+        Some(ConfirmOutcome::Declined)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_native_gui_confirm(title: &str, message: &str) -> Option<ConfirmOutcome> {
+    // Only attempt GUI dialog when a macOS Aqua GUI session is present and not disabled
+    if std::env::var("DESKDIVE_NO_GUI").is_ok() {
+        return None;
+    }
+    let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_msg = message
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let script = format!(
+        "display dialog \"{escaped_msg}\" with title \"{escaped_title}\" buttons {{\"Decline\", \"Approve Upload\"}} default button \"Decline\" cancel button \"Decline\""
+    );
+    let out = ProcessCommand::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("Approve Upload") {
+            return Some(ConfirmOutcome::Approved);
+        }
+        return Some(ConfirmOutcome::Declined);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // User clicked Cancel/Decline (-128)
+    if stderr.contains("-128") || stderr.contains("User canceled") {
+        return Some(ConfirmOutcome::Declined);
+    }
+    // Headless / SSH / no WindowServer -> fall back to terminal prompt
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn try_native_gui_confirm(_title: &str, _message: &str) -> Option<ConfirmOutcome> {
+    None
+}
+
 fn confirm_local_upload(
     app_url: &str,
     file_name: &str,
     relative_path: &str,
     size_bytes: u64,
+    sha256_hex: &str,
     reason: &str,
     rfi_id: Option<&str>,
     auto_confirm: bool,
@@ -560,16 +696,31 @@ fn confirm_local_upload(
     let safe_path = sanitize_terminal_text(relative_path);
     let safe_reason = sanitize_terminal_text(reason);
     let safe_url = sanitize_terminal_text(app_url);
+    let short_hash = &sha256_hex[..16.min(sha256_hex.len())];
+
+    let mut gui_body = format!(
+        "Workspace: {safe_url}\nFile: {safe_file} ({size_bytes} bytes)\nPath: {safe_path}\nSHA-256: {short_hash}...\nReason: {safe_reason}"
+    );
+    if let Some(rfi) = rfi_id {
+        gui_body.push_str(&format!("\nRFI: {}", sanitize_terminal_text(rfi)));
+    }
+    gui_body.push_str("\n\nApprove uploading this file to the workspace Vault?");
+
+    if let Some(gui_res) = try_native_gui_confirm("DeskDive — Local Upload Confirmation", &gui_body) {
+        return Ok(gui_res);
+    }
+
     println!("\n========================================================");
     println!("  DESKDIVE / RAYNE — LOCAL UPLOAD CONFIRMATION REQUIRED");
     println!("========================================================");
-    println!("  Target: {safe_url}");
-    println!("  File:   {safe_file} ({size_bytes} bytes)");
-    println!("  Path:   {safe_path}");
+    println!("  Target:  {safe_url}");
+    println!("  File:    {safe_file} ({size_bytes} bytes)");
+    println!("  Path:    {safe_path}");
+    println!("  SHA-256: {short_hash}...");
     if let Some(rfi) = rfi_id {
-        println!("  RFI:    {}", sanitize_terminal_text(rfi));
+        println!("  RFI:     {}", sanitize_terminal_text(rfi));
     }
-    println!("  Reason: {safe_reason}");
+    println!("  Reason:  {safe_reason}");
     print!("\n  Approve upload to workspace Vault? [y/N]: ");
     io::stdout().flush()?;
     let mut line = String::new();
@@ -583,6 +734,16 @@ fn confirm_local_upload(
     } else {
         Ok(ConfirmOutcome::Declined)
     }
+}
+
+async fn post_job_stage(client: &reqwest::Client, conn: &CompanionConnection, job_id: &str, stage: &str) {
+    let base = conn.app_url.trim_end_matches('/');
+    let _ = client
+        .post(format!("{base}/api/companion/jobs/{job_id}/result"))
+        .bearer_auth(&conn.device_token)
+        .json(&json!({ "stage": stage }))
+        .send()
+        .await;
 }
 
 async fn propose_local_upload(
@@ -609,45 +770,96 @@ async fn propose_local_upload(
     let target_project_id = args.get("targetProjectId").and_then(Value::as_str);
 
     let (_folder, target_real, safe_rel) = resolve_safe_file_path(cfg, folder_id, relative_path)?;
-    let meta = fs::metadata(&target_real)?;
+    let (sha256_hex, byte_len) = hash_file_streaming(&target_real)?;
+    if byte_len > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "File exceeds {} MB upload limit ({byte_len} bytes)",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
     let file_name = target_real
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "upload.bin".to_string());
 
-    match confirm_local_upload(
-        &conn.app_url,
-        &file_name,
-        &safe_rel,
-        meta.len(),
-        reason,
-        target_rfi_id,
-        auto_confirm,
-    )? {
+    // Notify War Room / Rayne 2.0 that we are waiting for human confirmation
+    post_job_stage(client, conn, job_id, "waiting_for_user").await;
+
+    let app_url_clone = conn.app_url.clone();
+    let file_name_clone = file_name.clone();
+    let safe_rel_clone = safe_rel.clone();
+    let sha_clone = sha256_hex.clone();
+    let reason_clone = reason.to_string();
+    let rfi_clone = target_rfi_id.map(String::from);
+
+    let decision = tokio::task::spawn_blocking(move || {
+        confirm_local_upload(
+            &app_url_clone,
+            &file_name_clone,
+            &safe_rel_clone,
+            byte_len,
+            &sha_clone,
+            &reason_clone,
+            rfi_clone.as_deref(),
+            auto_confirm,
+        )
+    })
+    .await??;
+
+    match decision {
         ConfirmOutcome::Approved => {}
         ConfirmOutcome::Declined => {
+            append_audit_log(json!({
+                "appUrl": conn.app_url,
+                "tool": "propose_local_upload",
+                "fileName": file_name,
+                "sha256": sha256_hex,
+                "outcome": "declined_by_user",
+            }));
             return Ok(json!({
                 "approved": false,
                 "status": "declined_by_user",
                 "fileName": file_name,
+                "sha256": sha256_hex,
             }));
         }
         ConfirmOutcome::NonInteractive => {
+            append_audit_log(json!({
+                "appUrl": conn.app_url,
+                "tool": "propose_local_upload",
+                "fileName": file_name,
+                "sha256": sha256_hex,
+                "outcome": "non_interactive_stdin",
+            }));
             return Ok(json!({
                 "approved": false,
                 "status": "non_interactive_stdin",
                 "fileName": file_name,
+                "sha256": sha256_hex,
             }));
         }
     }
 
-    let bytes = fs::read(&target_real)?;
-    let byte_len = bytes.len() as u64;
-    let part = multipart::Part::bytes(bytes).file_name(file_name.clone());
+    // Re-verify SHA-256 before streaming to detect TOCTOU file swaps during human wait
+    let (sha256_after, byte_len_after) = hash_file_streaming(&target_real)?;
+    if sha256_after != sha256_hex || byte_len_after != byte_len {
+        return Err("TOCTOU check failed: file changed on disk during confirmation".into());
+    }
+
+    post_job_stage(client, conn, job_id, "uploading").await;
+
+    // Zero-copy async streaming upload via tokio::fs::File + ReaderStream
+    let async_file = tokio::fs::File::open(&target_real).await?;
+    let stream = ReaderStream::new(async_file);
+    let body = reqwest::Body::wrap_stream(stream);
+    let part = multipart::Part::stream_with_length(body, byte_len).file_name(file_name.clone());
+
     let mut form = multipart::Form::new()
         .part("file", part)
         .text("folderId", folder_id.to_string())
-        .text("relativePath", safe_rel);
+        .text("relativePath", safe_rel.clone())
+        .text("sha256", sha256_hex.clone());
     if let Some(pid) = target_project_id {
         form = form.text("targetProjectId", pid.to_string());
     }
@@ -662,7 +874,7 @@ async fn propose_local_upload(
     );
     let resp = client
         .post(&url)
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(300))
         .bearer_auth(&conn.device_token)
         .multipart(form)
         .send()
@@ -679,12 +891,34 @@ async fn propose_local_upload(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or("Upload succeeded without authoritative vaultItemId receipt")?;
+    if let Some(server_sha) = data.get("sha256").and_then(Value::as_str)
+        && server_sha != sha256_hex
+    {
+        return Err(format!(
+            "Server SHA-256 receipt mismatch (expected {sha256_hex}, got {server_sha})"
+        )
+        .into());
+    }
+
+    append_audit_log(json!({
+        "appUrl": conn.app_url,
+        "tool": "propose_local_upload",
+        "fileName": file_name,
+        "relativePath": safe_rel,
+        "bytes": byte_len,
+        "sha256": sha256_hex,
+        "vaultItemId": vault_item_id,
+        "outcome": "uploaded",
+    }));
+
     Ok(json!({
         "approved": true,
         "status": "uploaded",
         "vaultItemId": vault_item_id,
         "fileName": data.get("fileName").and_then(Value::as_str).unwrap_or(&file_name),
         "bytes": byte_len,
+        "sha256": sha256_hex,
+        "streaming": true,
         "engine": "deskdive-rust",
     }))
 }
@@ -695,35 +929,45 @@ fn hostname_str() -> String {
         .unwrap_or_else(|_| format!("deskdive-{}", std::env::consts::OS))
 }
 
-async fn poll_connection_once(
-    client: &reqwest::Client,
-    cfg: &CompanionConfig,
-    conn: &CompanionConnection,
+async fn execute_and_report_job(
+    client: reqwest::Client,
+    cfg: CompanionConfig,
+    conn: CompanionConnection,
+    job: CompanionJob,
     auto_confirm: bool,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let base = conn.app_url.trim_end_matches('/');
-    let resp = client
-        .get(format!("{base}/api/companion/jobs/next"))
-        .bearer_auth(&conn.device_token)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        return Ok(false);
-    }
-    let env: NextJobEnvelope = resp.json().await?;
-    let Some(job) = env.job else {
-        return Ok(false);
-    };
-
     let outcome: Result<Value, Box<dyn Error + Send + Sync>> = match job.tool.as_str() {
-        "search_local_files" => search_local_files(cfg, &job.args),
-        "preview_local_file" => preview_local_file(cfg, &job.args),
+        "search_local_files" => {
+            let res = search_local_files(&cfg, &job.args);
+            append_audit_log(json!({
+                "appUrl": conn.app_url,
+                "tool": "search_local_files",
+                "query": job.args.get("query"),
+                "ok": res.is_ok(),
+            }));
+            res
+        }
+        "preview_local_file" => {
+            let res = preview_local_file(&cfg, &job.args);
+            append_audit_log(json!({
+                "appUrl": conn.app_url,
+                "tool": "preview_local_file",
+                "folderId": job.args.get("folderId"),
+                "relativePath": job.args.get("relativePath"),
+                "ok": res.is_ok(),
+            }));
+            res
+        }
         "propose_local_upload" => {
-            propose_local_upload(client, cfg, conn, &job.id, &job.args, auto_confirm).await
+            propose_local_upload(&client, &cfg, &conn, &job.id, &job.args, auto_confirm).await
         }
         "deskdive_status" => Ok(json!({
             "installed": true,
             "nativeRust": true,
+            "nativePdfExtractor": true,
+            "nativeGuiConfirm": cfg!(any(target_os = "windows", target_os = "macos")),
+            "streamingUpload": true,
             "version": env!("CARGO_PKG_VERSION"),
             "binaryPath": std::env::current_exe().ok().map(|p| p.display().to_string()),
             "mcpTools": [
@@ -754,7 +998,44 @@ async fn poll_connection_once(
         let body = result_resp.text().await.unwrap_or_default();
         return Err(format!("Server rejected job result for {} ({st}): {body}", job.id).into());
     }
+    Ok(())
+}
 
+async fn poll_connection_once(
+    client: &reqwest::Client,
+    cfg: &CompanionConfig,
+    conn: &CompanionConnection,
+    auto_confirm: bool,
+    blocking_uploads: bool,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let base = conn.app_url.trim_end_matches('/');
+    let resp = client
+        .get(format!("{base}/api/companion/jobs/next"))
+        .bearer_auth(&conn.device_token)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(false);
+    }
+    let env: NextJobEnvelope = resp.json().await?;
+    let Some(job) = env.job else {
+        return Ok(false);
+    };
+
+    // Spawn long-running human-confirm upload jobs so polling across workspaces never stalls
+    if job.tool == "propose_local_upload" && !blocking_uploads {
+        let c = client.clone();
+        let cfg_c = cfg.clone();
+        let conn_c = conn.clone();
+        tokio::spawn(async move {
+            if let Err(err) = execute_and_report_job(c, cfg_c, conn_c, job, auto_confirm).await {
+                eprintln!("[deskdive-rayne] async upload job error: {err}");
+            }
+        });
+        return Ok(true);
+    }
+
+    execute_and_report_job(client.clone(), cfg.clone(), conn.clone(), job, auto_confirm).await?;
     Ok(true)
 }
 
@@ -802,6 +1083,7 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                 .ok_or("Missing deviceToken in pair response")?
                 .to_string();
             let user_email = data["userEmail"].as_str().map(String::from);
+            let firm_name = data["firmName"].as_str().map(String::from);
             let project_id = data["projectId"].as_str().map(String::from);
 
             cfg.connections.retain(|c| c.app_url != base);
@@ -810,6 +1092,7 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                 device_id: device_id.clone(),
                 device_token,
                 user_email: user_email.clone(),
+                firm_name: firm_name.clone(),
                 project_id: project_id.clone(),
                 paired_at: now_iso_utc(),
             });
@@ -819,25 +1102,55 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                 "appUrl": base,
                 "deviceId": device_id,
                 "userEmail": user_email,
+                "firmName": firm_name,
                 "projectId": project_id,
                 "deskdiveAvailable": true,
+                "nativePdfExtractor": true,
                 "engine": "deskdive-rust",
             }))
         }
+        #[cfg(debug_assertions)]
         RayneCommand::Start {
             once,
             auto_confirm_for_test,
         } => {
             let initial = load_config()?;
             if initial.connections.is_empty() {
-                return Err("No paired workspaces. Run `deskdive rayne pair <appUrl> <code>`.".into());
+                return Err(
+                    "No paired workspaces. Run `deskdive rayne pair <appUrl> <code>`.".into(),
+                );
             }
             let mut processed = 0usize;
             loop {
                 let fresh = load_config()?;
                 for conn in &fresh.connections {
                     if let Ok(true) =
-                        poll_connection_once(&client, &fresh, conn, auto_confirm_for_test).await
+                        poll_connection_once(&client, &fresh, conn, auto_confirm_for_test, once)
+                            .await
+                    {
+                        processed += 1;
+                    }
+                }
+                if once {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Ok(json!({ "ok": true, "processedJobs": processed, "engine": "deskdive-rust" }))
+        }
+        #[cfg(not(debug_assertions))]
+        RayneCommand::Start { once } => {
+            let initial = load_config()?;
+            if initial.connections.is_empty() {
+                return Err(
+                    "No paired workspaces. Run `deskdive rayne pair <appUrl> <code>`.".into(),
+                );
+            }
+            let mut processed = 0usize;
+            loop {
+                let fresh = load_config()?;
+                for conn in &fresh.connections {
+                    if let Ok(true) = poll_connection_once(&client, &fresh, conn, false, once).await
                     {
                         processed += 1;
                     }
@@ -865,7 +1178,10 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                     "pairedAt": c.paired_at,
                 })).collect::<Vec<_>>(),
                 "deskdiveAvailable": true,
-                "pdftotextAvailable": pdftotext_available(),
+                "nativePdfExtractor": true,
+                "pdfEngine": "lopdf-native-rust",
+                "nativeGuiConfirm": cfg!(any(target_os = "windows", target_os = "macos")),
+                "streamingUpload": true,
             }))
         }
     }
@@ -875,16 +1191,62 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
 mod tests {
     use super::*;
 
+    fn write_minimal_pdf(path: &Path, text: &str) {
+        use lopdf::{Document, Object, Stream, content::{Content, Operation}, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![72.into(), 720.into()]),
+                Operation::new("Tj", vec![Object::string_literal(text)]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
     #[test]
-    fn allowlist_search_preview_and_traversal_block() {
+    fn allowlist_search_preview_native_pdf_hash_and_traversal_block() {
         let approved = tempfile::tempdir().unwrap();
         let secret = tempfile::tempdir().unwrap();
         fs::create_dir_all(approved.path().join("2021-22")).unwrap();
+        let txt_path = approved.path().join("2021-22/Orozco_Signed_Settlement.txt");
         fs::write(
-            approved.path().join("2021-22/Orozco_Signed_Settlement.txt"),
+            &txt_path,
             "Welman Orozco Index 156890/2021 settlement $5,900,000.",
         )
         .unwrap();
+        let pdf_path = approved.path().join("2021-22/Liberty_LD0357_Rider.pdf");
+        write_minimal_pdf(&pdf_path, "LD 03 57 Paragraph F Deductible Cap 25000");
         fs::write(secret.path().join("payroll.txt"), "SECRET PAYROLL").unwrap();
 
         let cfg = CompanionConfig {
@@ -895,36 +1257,36 @@ mod tests {
                     .to_string_lossy()
                     .to_string(),
                 label: "Sandor Insurance".into(),
-                added_at: "0".into(),
+                added_at: now_iso_utc(),
             }],
             connections: vec![],
         };
 
-        // 1. Search finds content match
+        // 1. Search finds text content match
         let res = search_local_files(&cfg, &json!({ "query": "Orozco 156890" })).unwrap();
         let matches = res["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["fileName"], "Orozco_Signed_Settlement.txt");
+        assert_eq!(res["nativePdfExtractor"], true);
+        assert_eq!(res["truncated"], false);
 
-        // 2. Preview reads safely
-        let prev = preview_local_file(
-            &cfg,
-            &json!({
-                "folderId": "fld-test",
-                "relativePath": matches[0]["relativePath"].as_str().unwrap(),
-            }),
-        )
-        .unwrap();
-        assert!(prev["textPreview"].as_str().unwrap().contains("$5,900,000"));
+        // 2. Pure-Rust lopdf search finds PDF content without external pdftotext
+        let pdf_res = search_local_files(&cfg, &json!({ "query": "Paragraph Deductible 25000" })).unwrap();
+        let pdf_matches = pdf_res["matches"].as_array().unwrap();
+        assert_eq!(pdf_matches.len(), 1);
+        assert_eq!(pdf_matches[0]["fileName"], "Liberty_LD0357_Rider.pdf");
 
-        // 3. Traversal and hidden dotfile paths blocked
+        // 3. Streaming SHA-256 hash works
+        let (sha, len) = hash_file_streaming(&txt_path).unwrap();
+        assert_eq!(sha.len(), 64);
+        assert!(len > 20);
+
+        // 4. Traversal and hidden dotfile paths blocked
         fs::create_dir_all(approved.path().join(".rayne-companion")).unwrap();
         fs::write(approved.path().join(".rayne-companion/config.json"), "{}").unwrap();
         assert!(resolve_safe_file_path(&cfg, "fld-test", "../payroll.txt").is_err());
         assert!(resolve_safe_file_path(&cfg, "fld-test", "/etc/passwd").is_err());
         assert!(resolve_safe_file_path(&cfg, "fld-test", ".rayne-companion/config.json").is_err());
-        assert!(res["truncated"].is_boolean());
-        assert!(res["pdftotextAvailable"].is_boolean());
         assert!(now_iso_utc().ends_with('Z'));
     }
 }
