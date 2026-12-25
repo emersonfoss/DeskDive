@@ -1040,7 +1040,14 @@ async fn poll_connection_once(
 }
 
 pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::HeaderName::from_static("x-rayne-companion-version"),
+        reqwest::header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
     let client = reqwest::Client::builder()
+        .user_agent(concat!("deskdive/", env!("CARGO_PKG_VERSION")))
+        .default_headers(default_headers)
         .timeout(Duration::from_secs(30))
         .build()?;
 
