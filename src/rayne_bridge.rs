@@ -58,6 +58,141 @@ pub enum RayneCommand {
     },
     /// Print companion config, approved folders, paired apps, and DeskDive readiness.
     Doctor,
+    /// Remove a paired workspace connection and delete its OS Keychain token.
+    Unpair {
+        /// Base URL of the workspace to unpair.
+        app_url: String,
+    },
+}
+
+const KEYCHAIN_SERVICE: &str = "com.emersonfoss.deskdive.rayne";
+
+fn active_token_custody_label() -> &'static str {
+    if use_file_token_fallback() {
+        return "file-fallback";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos-keychain"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows-credman"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "linux-secret-service"
+    }
+}
+
+fn use_file_token_fallback() -> bool {
+    std::env::var_os("RAYNE_COMPANION_HOME").is_some()
+        || std::env::var_os("DESKDIVE_TEST_FILE_TOKENS").is_some()
+}
+
+fn token_account_key(app_url: &str, device_id: &str) -> String {
+    format!("{}::{}", app_url.trim_end_matches('/'), device_id)
+}
+
+fn file_tokens_path() -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    Ok(config_dir()?.join("tokens.json"))
+}
+
+fn load_file_tokens() -> Result<std::collections::BTreeMap<String, String>, Box<dyn Error + Send + Sync>> {
+    let path = file_tokens_path()?;
+    if !path.exists() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let raw = fs::read_to_string(&path)?;
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+fn save_file_tokens(map: &std::collections::BTreeMap<String, String>) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let dir = config_dir()?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("tokens.json");
+    let raw = serde_json::to_string_pretty(map)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(raw.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, raw)?;
+    }
+    Ok(())
+}
+
+pub fn store_device_token(
+    app_url: &str,
+    device_id: &str,
+    token: &str,
+) -> Result<&'static str, Box<dyn Error + Send + Sync>> {
+    let account = token_account_key(app_url, device_id);
+    if use_file_token_fallback() {
+        let mut map = load_file_tokens()?;
+        map.insert(account, token.to_string());
+        save_file_tokens(&map)?;
+        return Ok("file-fallback");
+    }
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &account)?;
+    entry.set_password(token).map_err(|e| {
+        format!("Failed to store companion token in OS keychain ({e}). Ensure your login keychain is unlocked.")
+    })?;
+    Ok(active_token_custody_label())
+}
+
+pub fn load_device_token(
+    app_url: &str,
+    device_id: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let account = token_account_key(app_url, device_id);
+    if use_file_token_fallback() {
+        let map = load_file_tokens()?;
+        return map
+            .get(&account)
+            .cloned()
+            .ok_or_else(|| format!("Companion token not found in file store for {device_id}").into());
+    }
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &account)?;
+    entry.get_password().map_err(|e| {
+        format!("Failed to read companion token from OS keychain for {device_id} ({e}). Unlock your login keychain or re-pair.").into()
+    })
+}
+
+pub fn delete_device_token(app_url: &str, device_id: &str) {
+    let account = token_account_key(app_url, device_id);
+    if use_file_token_fallback() {
+        if let Ok(mut map) = load_file_tokens() {
+            map.remove(&account);
+            let _ = save_file_tokens(&map);
+        }
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, &account) {
+        let _ = entry.delete_credential();
+    }
+}
+
+fn resolve_bearer_token(conn: &CompanionConnection) -> Result<String, Box<dyn Error + Send + Sync>> {
+    if let Ok(tok) = load_device_token(&conn.app_url, &conn.device_id)
+        && !tok.trim().is_empty()
+    {
+        return Ok(tok);
+    }
+    if let Some(ref legacy) = conn.device_token
+        && !legacy.trim().is_empty()
+    {
+        return Ok(legacy.clone());
+    }
+    Err(format!("No stored token for device {} ({})", conn.device_id, conn.app_url).into())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +209,10 @@ pub struct ApprovedFolder {
 pub struct CompanionConnection {
     pub app_url: String,
     pub device_id: String,
-    pub device_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
+    #[serde(default)]
+    pub token_custody: Option<String>,
     pub user_email: Option<String>,
     pub firm_name: Option<String>,
     pub project_id: Option<String>,
@@ -177,7 +315,22 @@ pub fn load_config() -> Result<CompanionConfig, Box<dyn Error + Send + Sync>> {
         return Ok(CompanionConfig::default());
     }
     let raw = fs::read_to_string(&path)?;
-    Ok(serde_json::from_str(&raw)?)
+    let mut cfg: CompanionConfig = serde_json::from_str(&raw)?;
+    let mut migrated = false;
+    for conn in &mut cfg.connections {
+        if let Some(legacy_tok) = conn.device_token.as_deref()
+            && !legacy_tok.trim().is_empty()
+            && let Ok(custody) = store_device_token(&conn.app_url, &conn.device_id, legacy_tok)
+        {
+            conn.device_token = None;
+            conn.token_custody = Some(custody.to_string());
+            migrated = true;
+        }
+    }
+    if migrated {
+        let _ = save_config(&cfg);
+    }
+    Ok(cfg)
 }
 
 pub fn save_config(cfg: &CompanionConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -798,10 +951,13 @@ fn confirm_local_upload(
 }
 
 async fn post_job_stage(client: &reqwest::Client, conn: &CompanionConnection, job_id: &str, stage: &str) {
+    let Ok(token) = resolve_bearer_token(conn) else {
+        return;
+    };
     let base = conn.app_url.trim_end_matches('/');
     let _ = client
         .post(format!("{base}/api/companion/jobs/{job_id}/result"))
-        .bearer_auth(&conn.device_token)
+        .bearer_auth(&token)
         .json(&json!({ "stage": stage }))
         .send()
         .await;
@@ -933,10 +1089,11 @@ async fn propose_local_upload(
         conn.app_url.trim_end_matches('/'),
         job_id
     );
+    let bearer = resolve_bearer_token(conn)?;
     let resp = client
         .post(&url)
         .timeout(Duration::from_secs(300))
-        .bearer_auth(&conn.device_token)
+        .bearer_auth(&bearer)
         .multipart(form)
         .send()
         .await?;
@@ -1048,9 +1205,10 @@ async fn execute_and_report_job(
         Err(err) => json!({ "ok": false, "result": Value::Null, "error": err.to_string() }),
     };
 
+    let bearer = resolve_bearer_token(&conn)?;
     let result_resp = client
         .post(format!("{base}/api/companion/jobs/{}/result", job.id))
-        .bearer_auth(&conn.device_token)
+        .bearer_auth(&bearer)
         .json(&payload)
         .send()
         .await?;
@@ -1070,9 +1228,10 @@ async fn poll_connection_once(
     blocking_uploads: bool,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let base = conn.app_url.trim_end_matches('/');
+    let bearer = resolve_bearer_token(conn)?;
     let resp = client
         .get(format!("{base}/api/companion/jobs/next"))
-        .bearer_auth(&conn.device_token)
+        .bearer_auth(&bearer)
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -1154,11 +1313,18 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
             let firm_name = data["firmName"].as_str().map(String::from);
             let project_id = data["projectId"].as_str().map(String::from);
 
+            let custody = store_device_token(&base, &device_id, &device_token)?;
+            for old in cfg.connections.iter().filter(|c| c.app_url == base) {
+                if old.device_id != device_id {
+                    delete_device_token(&old.app_url, &old.device_id);
+                }
+            }
             cfg.connections.retain(|c| c.app_url != base);
             cfg.connections.push(CompanionConnection {
                 app_url: base.clone(),
                 device_id: device_id.clone(),
-                device_token,
+                device_token: None,
+                token_custody: Some(custody.to_string()),
                 user_email: user_email.clone(),
                 firm_name: firm_name.clone(),
                 project_id: project_id.clone(),
@@ -1172,6 +1338,7 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                 "userEmail": user_email,
                 "firmName": firm_name,
                 "projectId": project_id,
+                "tokenCustody": custody,
                 "deskdiveAvailable": true,
                 "nativePdfExtractor": true,
                 "engine": "deskdive-rust",
@@ -1253,13 +1420,37 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                     "appUrl": c.app_url,
                     "deviceId": c.device_id,
                     "userEmail": c.user_email,
+                    "firmName": c.firm_name,
+                    "tokenCustody": c.token_custody.as_deref().unwrap_or(active_token_custody_label()),
                     "pairedAt": c.paired_at,
                 })).collect::<Vec<_>>(),
+                "tokenCustody": active_token_custody_label(),
                 "deskdiveAvailable": true,
                 "nativePdfExtractor": true,
                 "pdfEngine": "lopdf-native-rust",
                 "nativeGuiConfirm": cfg!(any(target_os = "windows", target_os = "macos")),
                 "streamingUpload": true,
+            }))
+        }
+        RayneCommand::Unpair { app_url } => {
+            let base = app_url.trim_end_matches('/').to_string();
+            let mut cfg = load_config()?;
+            let mut removed = 0usize;
+            for conn in cfg
+                .connections
+                .iter()
+                .filter(|c| c.app_url.trim_end_matches('/') == base)
+            {
+                delete_device_token(&conn.app_url, &conn.device_id);
+                removed += 1;
+            }
+            cfg.connections
+                .retain(|c| c.app_url.trim_end_matches('/') != base);
+            save_config(&cfg)?;
+            Ok(json!({
+                "unpaired": removed > 0,
+                "removed": removed,
+                "appUrl": base,
             }))
         }
     }
@@ -1366,5 +1557,39 @@ mod tests {
         assert!(resolve_safe_file_path(&cfg, "fld-test", "/etc/passwd").is_err());
         assert!(resolve_safe_file_path(&cfg, "fld-test", ".rayne-companion/config.json").is_err());
         assert!(now_iso_utc().ends_with('Z'));
+    }
+
+    #[test]
+    fn token_custody_legacy_migration_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        // SAFETY: single-threaded unit test using isolated temp dir
+        unsafe { std::env::set_var("RAYNE_COMPANION_HOME", tmp.path()) };
+        let legacy_json = json!({
+            "approvedFolders": [],
+            "connections": [{
+                "appUrl": "https://example.invalid",
+                "deviceId": "cmp-dev-legacy1",
+                "deviceToken": "super-secret-legacy-token-123",
+                "userEmail": "rygo@fosslaw.co",
+                "pairedAt": "2026-12-24T00:00:00Z"
+            }]
+        });
+        fs::write(tmp.path().join("config.json"), serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+        // Loading config migrates legacy plaintext token out of config.json
+        let cfg = load_config().unwrap();
+        assert_eq!(cfg.connections.len(), 1);
+        assert!(cfg.connections[0].device_token.is_none());
+        let rewritten = fs::read_to_string(tmp.path().join("config.json")).unwrap();
+        assert!(!rewritten.contains("super-secret-legacy-token-123"));
+
+        // Token resolves cleanly from token store
+        let resolved = resolve_bearer_token(&cfg.connections[0]).unwrap();
+        assert_eq!(resolved, "super-secret-legacy-token-123");
+
+        // Deleting removes token
+        delete_device_token("https://example.invalid", "cmp-dev-legacy1");
+        assert!(resolve_bearer_token(&cfg.connections[0]).is_err());
+        unsafe { std::env::remove_var("RAYNE_COMPANION_HOME") };
     }
 }
