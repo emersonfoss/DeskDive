@@ -217,8 +217,52 @@ mod native {
         }
     }
 
+    const RAYNE_ADD_FOLDER: isize = 10;
+    const RAYNE_START_SCREEN: isize = 11;
+    const RAYNE_STOP_SCREEN: isize = 12;
+    const RAYNE_OPEN_AUDIT: isize = 13;
+
+    fn spawn_rayne_tray_command(tag: isize) {
+        std::thread::spawn(move || {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            match tag {
+                RAYNE_ADD_FOLDER => {
+                    let _ = std::process::Command::new(exe)
+                        .args(["rayne", "pick-folder"])
+                        .status();
+                }
+                RAYNE_START_SCREEN => {
+                    let _ = std::process::Command::new(exe)
+                        .args(["rayne", "screen-session", "--minutes", "15", "--mode", "step-confirm"])
+                        .status();
+                }
+                RAYNE_STOP_SCREEN => {
+                    let _ = std::process::Command::new(exe)
+                        .args(["rayne", "screen-session", "--stop"])
+                        .status();
+                }
+                RAYNE_OPEN_AUDIT => {
+                    if let Ok(dir) = crate::rayne_bridge::config_dir() {
+                        let log = dir.join("audit.jsonl");
+                        let _ = std::process::Command::new("open").arg(log).status();
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
     extern "C" fn perform(target: Id, _cmd: Id, sender: Id) {
         let tag = unsafe { msg!(sender, c"tag", isize) };
+        if matches!(
+            tag,
+            RAYNE_ADD_FOLDER | RAYNE_START_SCREEN | RAYNE_STOP_SCREEN | RAYNE_OPEN_AUDIT
+        ) {
+            spawn_rayne_tray_command(tag);
+            return;
+        }
         let popup = ITEMS.with(|items| {
             let items = items.try_borrow().ok()?;
             let item = items.values().find(|item| item.target == target)?;
@@ -364,6 +408,15 @@ mod native {
                 }
                 if let Some(recording) = super::recording_entry(panel) {
                     entries.insert(entries.len() - 1, recording);
+                }
+                let rayne_entries = [
+                    (RAYNE_ADD_FOLDER, "Rayne: Add Approved Folder…"),
+                    (RAYNE_START_SCREEN, "Rayne: Start 15m Screen Session"),
+                    (RAYNE_STOP_SCREEN, "Rayne: Stop Screen Session"),
+                    (RAYNE_OPEN_AUDIT, "Rayne: Open Audit Log"),
+                ];
+                for item_entry in rayne_entries {
+                    entries.insert(entries.len() - 1, item_entry);
                 }
                 for (tag, label) in entries {
                     let Ok(title) = CString::new(label) else {

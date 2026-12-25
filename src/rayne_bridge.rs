@@ -38,6 +38,9 @@ pub enum RayneCommand {
         /// Optional human-readable label (defaults to folder name).
         #[arg(long)]
         label: Option<String>,
+        /// Optional workspace URL to restrict this folder to (per-workspace isolation).
+        #[arg(long)]
+        app_url: Option<String>,
     },
     /// Pair this DeskDive binary with War Room or Rayne 2.0 using a 6-char code.
     Pair {
@@ -68,6 +71,9 @@ pub enum RayneCommand {
         /// Optional human-readable label (defaults to folder name).
         #[arg(long)]
         label: Option<String>,
+        /// Optional workspace URL to restrict this folder to (per-workspace isolation).
+        #[arg(long)]
+        app_url: Option<String>,
     },
     /// Handle a `deskdive://pair?appUrl=...&code=...` deep-link with local confirmation.
     OpenUrl {
@@ -343,6 +349,24 @@ pub struct ApprovedFolder {
     pub path: String,
     pub label: String,
     pub added_at: String,
+    /// When non-empty, restricts this folder strictly to the listed paired workspace URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_app_urls: Vec<String>,
+}
+
+impl ApprovedFolder {
+    pub fn allows_app(&self, app_url: Option<&str>) -> bool {
+        if self.allowed_app_urls.is_empty() {
+            return true;
+        }
+        let Some(target) = app_url else {
+            return true;
+        };
+        let norm = target.trim_end_matches('/');
+        self.allowed_app_urls
+            .iter()
+            .any(|u| u.trim_end_matches('/') == norm)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,11 +516,20 @@ pub fn add_approved_folder(
     dir: &Path,
     label: Option<String>,
 ) -> Result<ApprovedFolder, Box<dyn Error + Send + Sync>> {
+    add_approved_folder_for_app(dir, label, None)
+}
+
+pub fn add_approved_folder_for_app(
+    dir: &Path,
+    label: Option<String>,
+    app_url: Option<String>,
+) -> Result<ApprovedFolder, Box<dyn Error + Send + Sync>> {
     let canonical = fs::canonicalize(dir)?;
     if !canonical.is_dir() {
         return Err(format!("Not a directory: {}", canonical.display()).into());
     }
     let canonical_str = canonical.to_string_lossy().to_string();
+    let norm_app = app_url.map(|u| u.trim_end_matches('/').to_string());
     let mut cfg = load_config()?;
     if let Some(existing) = cfg
         .approved_folders
@@ -505,6 +538,12 @@ pub fn add_approved_folder(
     {
         if let Some(l) = label {
             existing.label = l;
+        }
+        if let Some(ref u) = norm_app
+            && !existing.allowed_app_urls.is_empty()
+            && !existing.allowed_app_urls.iter().any(|x| x.trim_end_matches('/') == u)
+        {
+            existing.allowed_app_urls.push(u.clone());
         }
         let cloned = existing.clone();
         save_config(&cfg)?;
@@ -520,6 +559,7 @@ pub fn add_approved_folder(
         path: canonical_str,
         label: label.unwrap_or(fallback_label),
         added_at: now_iso_utc(),
+        allowed_app_urls: norm_app.into_iter().collect(),
     };
     cfg.approved_folders.push(entry.clone());
     save_config(&cfg)?;
@@ -534,12 +574,24 @@ pub fn resolve_safe_file_path(
     folder_id: &str,
     relative_path: &str,
 ) -> Result<(ApprovedFolder, PathBuf, String), Box<dyn Error + Send + Sync>> {
+    resolve_safe_file_path_for_app(cfg, folder_id, relative_path, None)
+}
+
+pub fn resolve_safe_file_path_for_app(
+    cfg: &CompanionConfig,
+    folder_id: &str,
+    relative_path: &str,
+    app_url: Option<&str>,
+) -> Result<(ApprovedFolder, PathBuf, String), Box<dyn Error + Send + Sync>> {
     let folder = cfg
         .approved_folders
         .iter()
         .find(|f| f.id == folder_id)
         .ok_or_else(|| format!("Unapproved or unknown folderId: {folder_id}"))?
         .clone();
+    if !folder.allows_app(app_url) {
+        return Err(format!("Folder {folder_id} is not authorized for this workspace").into());
+    }
 
     let rel = Path::new(relative_path);
     if relative_path.is_empty() || rel.is_absolute() {
@@ -646,6 +698,14 @@ fn extract_text_snippet(path: &Path, max_bytes: usize) -> String {
 pub fn search_local_files(
     cfg: &CompanionConfig,
     args: &Value,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    search_local_files_for_app(cfg, args, None)
+}
+
+pub fn search_local_files_for_app(
+    cfg: &CompanionConfig,
+    args: &Value,
+    app_url: Option<&str>,
 ) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let query = args
         .get("query")
@@ -828,6 +888,9 @@ pub fn search_local_files(
 
     // Pass 1: Instant filename/path search across all approved folders
     for folder in &cfg.approved_folders {
+        if !folder.allows_app(app_url) {
+            continue;
+        }
         if let Some(fid) = folder_filter
             && folder.id != fid
         {
@@ -913,6 +976,14 @@ pub fn preview_local_file(
     cfg: &CompanionConfig,
     args: &Value,
 ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    preview_local_file_for_app(cfg, args, None)
+}
+
+pub fn preview_local_file_for_app(
+    cfg: &CompanionConfig,
+    args: &Value,
+    app_url: Option<&str>,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let folder_id = args
         .get("folderId")
         .and_then(Value::as_str)
@@ -927,7 +998,8 @@ pub fn preview_local_file(
         .unwrap_or(16384)
         .clamp(512, 65536) as usize;
 
-    let (_folder, target_real, _safe_rel) = resolve_safe_file_path(cfg, folder_id, relative_path)?;
+    let (_folder, target_real, _safe_rel) =
+        resolve_safe_file_path_for_app(cfg, folder_id, relative_path, app_url)?;
     let meta = fs::metadata(&target_real)?;
     let text = extract_text_snippet(&target_real, max_bytes);
     let file_name = target_real
@@ -1127,7 +1199,8 @@ async fn propose_local_upload(
     let target_rfi_id = args.get("targetRfiId").and_then(Value::as_str);
     let target_project_id = args.get("targetProjectId").and_then(Value::as_str);
 
-    let (_folder, target_real, safe_rel) = resolve_safe_file_path(cfg, folder_id, relative_path)?;
+    let (_folder, target_real, safe_rel) =
+        resolve_safe_file_path_for_app(cfg, folder_id, relative_path, Some(&conn.app_url))?;
     let (sha256_hex, byte_len) = hash_file_streaming(&target_real)?;
     if byte_len > MAX_UPLOAD_BYTES {
         return Err(format!(
@@ -1298,7 +1371,7 @@ async fn execute_and_report_job(
     let base = conn.app_url.trim_end_matches('/');
     let outcome: Result<Value, Box<dyn Error + Send + Sync>> = match job.tool.as_str() {
         "search_local_files" => {
-            let res = search_local_files(&cfg, &job.args);
+            let res = search_local_files_for_app(&cfg, &job.args, Some(&conn.app_url));
             append_audit_log(json!({
                 "appUrl": conn.app_url,
                 "tool": "search_local_files",
@@ -1308,7 +1381,7 @@ async fn execute_and_report_job(
             res
         }
         "preview_local_file" => {
-            let res = preview_local_file(&cfg, &job.args);
+            let res = preview_local_file_for_app(&cfg, &job.args, Some(&conn.app_url));
             append_audit_log(json!({
                 "appUrl": conn.app_url,
                 "tool": "preview_local_file",
@@ -1562,14 +1635,18 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
         .build()?;
 
     match cmd {
-        RayneCommand::AddFolder { path, label } => {
-            let entry = add_approved_folder(&path, label)?;
+        RayneCommand::AddFolder {
+            path,
+            label,
+            app_url,
+        } => {
+            let entry = add_approved_folder_for_app(&path, label, app_url)?;
             Ok(serde_json::to_value(entry)?)
         }
         RayneCommand::Pair { app_url, code } => pair_workspace(&client, &app_url, &code).await,
-        RayneCommand::PickFolder { label } => {
+        RayneCommand::PickFolder { label, app_url } => {
             if let Some(dir) = pick_folder_native()? {
-                let entry = add_approved_folder(&dir, label)?;
+                let entry = add_approved_folder_for_app(&dir, label, app_url)?;
                 Ok(serde_json::to_value(entry)?)
             } else {
                 Ok(json!({ "cancelled": true }))
@@ -1596,10 +1673,13 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
             }
             // If user hasn't picked any folder yet, open native folder picker first so they never hit "0 folders"
             let cfg_before = load_config()?;
-            if cfg_before.approved_folders.is_empty()
+            if !cfg_before
+                .approved_folders
+                .iter()
+                .any(|f| f.allows_app(Some(&app_url)))
                 && let Ok(Some(dir)) = pick_folder_native()
             {
-                let _ = add_approved_folder(&dir, None);
+                let _ = add_approved_folder_for_app(&dir, None, Some(app_url.clone()));
             }
             pair_workspace(&client, &app_url, &code).await
         }
@@ -1821,6 +1901,7 @@ mod tests {
                     .to_string(),
                 label: "Sandor Insurance".into(),
                 added_at: now_iso_utc(),
+                allowed_app_urls: vec![],
             }],
             connections: vec![],
         };
@@ -1943,5 +2024,41 @@ mod tests {
         save_screen_lease(&expired).unwrap();
         assert!(load_active_screen_lease("https://war-room.example").is_err());
         unsafe { std::env::remove_var("RAYNE_COMPANION_HOME") };
+    }
+
+    #[test]
+    fn per_workspace_folder_isolation() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        fs::write(dir_a.path().join("firm_a_secret.txt"), "Firm A privileged memo").unwrap();
+        fs::write(dir_b.path().join("firm_b_secret.txt"), "Firm B privileged memo").unwrap();
+
+        let cfg = CompanionConfig {
+            approved_folders: vec![
+                ApprovedFolder {
+                    id: "fld-a".into(),
+                    path: fs::canonicalize(dir_a.path()).unwrap().to_string_lossy().to_string(),
+                    label: "Firm A".into(),
+                    added_at: now_iso_utc(),
+                    allowed_app_urls: vec!["https://firm-a.example".into()],
+                },
+                ApprovedFolder {
+                    id: "fld-b".into(),
+                    path: fs::canonicalize(dir_b.path()).unwrap().to_string_lossy().to_string(),
+                    label: "Firm B".into(),
+                    added_at: now_iso_utc(),
+                    allowed_app_urls: vec!["https://firm-b.example".into()],
+                },
+            ],
+            connections: vec![],
+        };
+
+        // Firm A sees ONLY Firm A's file and is blocked from resolving/previewing Firm B's folder
+        let res_a = search_local_files_for_app(&cfg, &json!({ "query": "privileged" }), Some("https://firm-a.example")).unwrap();
+        let hits_a = res_a["matches"].as_array().unwrap();
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0]["fileName"], "firm_a_secret.txt");
+        assert!(resolve_safe_file_path_for_app(&cfg, "fld-b", "firm_b_secret.txt", Some("https://firm-a.example")).is_err());
+        assert!(preview_local_file_for_app(&cfg, &json!({ "folderId": "fld-b", "relativePath": "firm_b_secret.txt" }), Some("https://firm-a.example")).is_err());
     }
 }
