@@ -377,6 +377,33 @@ fn envelope(status: &ControlStatus) -> Envelope {
     }
 }
 
+/// Public tool session wrapper allowing in-process bridges (e.g. `rayne_bridge`)
+/// to reuse DeskDive's exact MCP dispatch, HUD exclusion, and local Confirm gates.
+#[derive(Default)]
+pub struct McpToolSession {
+    last: Option<SentView>,
+}
+
+impl McpToolSession {
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub async fn call_tool(
+        &mut self,
+        host: &dyn Host,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, Value> {
+        call(
+            host,
+            json!({ "name": name, "arguments": arguments }),
+            &mut self.last,
+        )
+        .await
+    }
+}
+
 async fn call(
     host: &dyn Host,
     request: Value,

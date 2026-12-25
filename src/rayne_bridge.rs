@@ -74,6 +74,136 @@ pub enum RayneCommand {
         /// Full `deskdive://` URL delivered by the OS.
         url: String,
     },
+    /// Start or stop a local time-boxed Supervised Screen Control Session (Gear 2).
+    ScreenSession {
+        /// Duration in minutes (1–60, default 15). Ignored when --stop is set.
+        #[arg(long, default_value_t = 15)]
+        minutes: u16,
+        /// Optional workspace URL to restrict screen control to (defaults to first paired workspace).
+        #[arg(long)]
+        app_url: Option<String>,
+        /// Execution safety mode: `step-confirm` (default, local HUD confirm per action) or `guide` (annotate-only).
+        #[arg(long, default_value = "step-confirm")]
+        mode: String,
+        /// Immediately terminate any active Supervised Screen Control Session.
+        #[arg(long)]
+        stop: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisedScreenLease {
+    pub active: bool,
+    pub allowed_app_url: String,
+    pub mode: String,
+    pub expires_at_unix: u64,
+    pub started_at: String,
+}
+
+fn screen_session_path() -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    Ok(config_dir()?.join("screen_session.json"))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn load_active_screen_lease(
+    app_url: &str,
+) -> Result<SupervisedScreenLease, Box<dyn Error + Send + Sync>> {
+    let path = screen_session_path()?;
+    if !path.exists() {
+        return Err(
+            "Supervised Screen Session is not active on this device. Start one locally via `deskdive rayne screen-session --minutes 15`."
+                .into(),
+        );
+    }
+    let raw = fs::read_to_string(&path)?;
+    let lease: SupervisedScreenLease = serde_json::from_str(&raw)?;
+    if !lease.active {
+        return Err("Supervised Screen Session is inactive.".into());
+    }
+    if now_unix_secs() >= lease.expires_at_unix {
+        let _ = fs::remove_file(&path);
+        return Err("Supervised Screen Session expired. Start a new session locally.".into());
+    }
+    let expected = lease.allowed_app_url.trim_end_matches('/');
+    let actual = app_url.trim_end_matches('/');
+    if expected != actual {
+        return Err(format!(
+            "Supervised Screen Session is bound to {expected}, not {actual}."
+        )
+        .into());
+    }
+    Ok(lease)
+}
+
+pub fn save_screen_lease(lease: &SupervisedScreenLease) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let dir = config_dir()?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("screen_session.json");
+    let raw = serde_json::to_string_pretty(lease)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(raw.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, raw)?;
+    }
+    Ok(())
+}
+
+async fn run_supervised_screen_tool(
+    conn: &CompanionConnection,
+    tool: &str,
+    args: Value,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    let lease = load_active_screen_lease(&conn.app_url)?;
+    let ipc = std::sync::Arc::new(crate::daemon::LocalIpcClient::connect_default());
+    let Some(host) = crate::host::IpcHost::attach(ipc.clone()).await? else {
+        return Err(
+            "DeskDive resident daemon is not running locally. Start DeskDive (`deskdive daemon run` or `deskdive ui`) first."
+                .into(),
+        );
+    };
+    let exec_mode = if lease.mode == "guide" {
+        crate::control::ExecutionMode::Guide
+    } else {
+        crate::control::ExecutionMode::StepConfirm
+    };
+    let _ = crate::daemon::DaemonIpc::request(
+        ipc.as_ref(),
+        crate::daemon::IpcRequest::UpdateSettings(crate::daemon::RuntimeSettingsPatch {
+            mode: Some(exec_mode),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let mut session = crate::mcp::McpToolSession::new();
+    let res = session.call_tool(&host, tool, args).await;
+    append_audit_log(json!({
+        "appUrl": conn.app_url,
+        "tool": tool,
+        "screenMode": lease.mode,
+        "ok": res.is_ok(),
+    }));
+    match res {
+        Ok(val) => Ok(val),
+        Err(err_val) => Err(format!("DeskDive screen tool rejected: {err_val}").into()),
+    }
 }
 
 const KEYCHAIN_SERVICE: &str = "com.emersonfoss.deskdive.rayne";
@@ -1208,6 +1338,9 @@ async fn execute_and_report_job(
                 "session_stop"
             ],
         })),
+        "desktop_observe" | "desktop_act" | "overlay_annotate" | "session_status" | "session_stop" => {
+            run_supervised_screen_tool(&conn, &job.tool, job.args).await
+        }
         other => Err(format!("Unsupported tool: {other}").into()),
     };
 
@@ -1470,6 +1603,41 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
             }
             pair_workspace(&client, &app_url, &code).await
         }
+        RayneCommand::ScreenSession {
+            minutes,
+            app_url,
+            mode,
+            stop,
+        } => {
+            let path = screen_session_path()?;
+            if stop {
+                let _ = fs::remove_file(&path);
+                let ipc = std::sync::Arc::new(crate::daemon::LocalIpcClient::connect_default());
+                if let Ok(Some(host)) = crate::host::IpcHost::attach(ipc).await {
+                    let _ = crate::host::Host::stop(&host).await;
+                }
+                return Ok(json!({ "active": false, "stopped": true }));
+            }
+            let cfg = load_config()?;
+            let target_url = app_url
+                .or_else(|| cfg.connections.first().map(|c| c.app_url.clone()))
+                .ok_or("No paired workspace found. Pair first or pass --app-url.")?;
+            let clamped = minutes.clamp(1, 60);
+            let normalized_mode = if mode.eq_ignore_ascii_case("guide") {
+                "guide".to_string()
+            } else {
+                "step-confirm".to_string()
+            };
+            let lease = SupervisedScreenLease {
+                active: true,
+                allowed_app_url: target_url.trim_end_matches('/').to_string(),
+                mode: normalized_mode,
+                expires_at_unix: now_unix_secs() + (clamped as u64) * 60,
+                started_at: now_iso_utc(),
+            };
+            save_screen_lease(&lease)?;
+            Ok(serde_json::to_value(lease)?)
+        }
         #[cfg(debug_assertions)]
         RayneCommand::Start {
             once,
@@ -1685,8 +1853,11 @@ mod tests {
         assert!(now_iso_utc().ends_with('Z'));
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn token_custody_legacy_migration_and_delete() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         // SAFETY: single-threaded unit test using isolated temp dir
         unsafe { std::env::set_var("RAYNE_COMPANION_HOME", tmp.path()) };
@@ -1737,5 +1908,40 @@ mod tests {
         assert!(parse_deeplink_pair_url("deskdive://exec?appUrl=https://app.raynelaw.io&code=XYZ789").is_err());
         // Bad code rejected
         assert!(parse_deeplink_pair_url("deskdive://pair?appUrl=https://app.raynelaw.io&code=a").is_err());
+    }
+
+    #[test]
+    fn screen_session_lease_fail_closed_and_expiry() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // SAFETY: isolated unit test tempdir
+        unsafe { std::env::set_var("RAYNE_COMPANION_HOME", tmp.path()) };
+
+        // 1. Missing lease fails closed
+        assert!(load_active_screen_lease("https://war-room.example").is_err());
+
+        // 2. Active lease succeeds for bound URL and rejects wrong URL
+        let active = SupervisedScreenLease {
+            active: true,
+            allowed_app_url: "https://war-room.example".into(),
+            mode: "step-confirm".into(),
+            expires_at_unix: now_unix_secs() + 300,
+            started_at: now_iso_utc(),
+        };
+        save_screen_lease(&active).unwrap();
+        assert!(load_active_screen_lease("https://war-room.example").is_ok());
+        assert!(load_active_screen_lease("https://evil.example").is_err());
+
+        // 3. Expired lease fails closed
+        let expired = SupervisedScreenLease {
+            active: true,
+            allowed_app_url: "https://war-room.example".into(),
+            mode: "step-confirm".into(),
+            expires_at_unix: now_unix_secs().saturating_sub(5),
+            started_at: now_iso_utc(),
+        };
+        save_screen_lease(&expired).unwrap();
+        assert!(load_active_screen_lease("https://war-room.example").is_err());
+        unsafe { std::env::remove_var("RAYNE_COMPANION_HOME") };
     }
 }
