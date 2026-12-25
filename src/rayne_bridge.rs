@@ -393,10 +393,27 @@ pub fn search_local_files(
     let mut matches: Vec<Value> = Vec::new();
     let mut scanned_files: usize = 0;
     let mut skipped_unreadable_dirs: usize = 0;
+    let mut skipped_large_pdfs: usize = 0;
     const MAX_SCAN: usize = 5000;
+    const MAX_PDF_CONTENT_SCAN_BYTES: u64 = 5 * 1024 * 1024;
+    let started = std::time::Instant::now();
+    let time_budget = Duration::from_secs(5);
+
+    struct Candidate {
+        folder_id: String,
+        folder_label: String,
+        full: PathBuf,
+        rel: String,
+        name: String,
+        ext: String,
+        size_bytes: u64,
+        mod_secs: u64,
+    }
+
+    let mut content_candidates: Vec<Candidate> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
-    fn walk_dir(
+    fn collect_dir(
         folder: &ApprovedFolder,
         root_real: &Path,
         dir: &Path,
@@ -404,10 +421,11 @@ pub fn search_local_files(
         exts: &Option<HashSet<String>>,
         max_results: usize,
         matches: &mut Vec<Value>,
+        content_candidates: &mut Vec<Candidate>,
         scanned_files: &mut usize,
         skipped_dirs: &mut usize,
     ) {
-        if matches.len() >= max_results || *scanned_files >= MAX_SCAN {
+        if *scanned_files >= MAX_SCAN {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else {
@@ -415,11 +433,11 @@ pub fn search_local_files(
             return;
         };
         for entry in rd.flatten() {
-            if matches.len() >= max_results || *scanned_files >= MAX_SCAN {
+            if *scanned_files >= MAX_SCAN {
                 break;
             }
             let name_os = entry.file_name();
-            let name = name_os.to_string_lossy();
+            let name = name_os.to_string_lossy().to_string();
             if name.starts_with('.') {
                 continue;
             }
@@ -429,7 +447,7 @@ pub fn search_local_files(
             };
             if ft.is_dir() {
                 if !is_skip_dir(&name) {
-                    walk_dir(
+                    collect_dir(
                         folder,
                         root_real,
                         &full,
@@ -437,6 +455,7 @@ pub fn search_local_files(
                         exts,
                         max_results,
                         matches,
+                        content_candidates,
                         scanned_files,
                         skipped_dirs,
                     );
@@ -461,64 +480,59 @@ pub fn search_local_files(
             let rel = full
                 .strip_prefix(root_real)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| name.to_string());
+                .unwrap_or_else(|_| name.clone());
+            let Ok(meta) = fs::metadata(&full) else {
+                continue;
+            };
+            let size_bytes = meta.len();
+            let mod_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
             let lower_rel = rel.to_ascii_lowercase();
-            let name_hit = terms.iter().all(|t| lower_rel.contains(t));
-
-            let mut match_type: Option<&str> = None;
-            let mut snippet = String::new();
-
-            if name_hit {
-                match_type = Some("filename");
-                let text = extract_text_snippet(&full, 4096);
-                snippet = text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(220)
-                    .collect();
-            } else if is_text_ext(&ext) || ext == "pdf" {
-                let text = extract_text_snippet(&full, 65536);
-                let lower_text = text.to_ascii_lowercase();
-                if !lower_text.is_empty() && terms.iter().all(|t| lower_text.contains(t)) {
-                    match_type = Some("content");
-                    if let Some(idx) = lower_text.find(&terms[0]) {
-                        let start = idx.saturating_sub(60);
-                        let end = (start + 220).min(text.len());
-                        let safe_start = text.floor_char_boundary(start);
-                        let safe_end = text.ceil_char_boundary(end);
-                        snippet = text[safe_start..safe_end]
+            if terms.iter().all(|t| lower_rel.contains(t)) {
+                if matches.len() < max_results {
+                    let snippet = if is_text_ext(&ext) {
+                        extract_text_snippet(&full, 2048)
                             .split_whitespace()
                             .collect::<Vec<_>>()
-                            .join(" ");
-                    }
+                            .join(" ")
+                            .chars()
+                            .take(220)
+                            .collect()
+                    } else {
+                        String::new()
+                    };
+                    matches.push(json!({
+                        "folderId": folder.id,
+                        "folderLabel": folder.label,
+                        "relativePath": rel,
+                        "fileName": name,
+                        "sizeBytes": size_bytes,
+                        "modifiedAt": mod_secs,
+                        "matchType": "filename",
+                        "snippet": snippet,
+                    }));
                 }
-            }
-
-            if let Some(mt) = match_type
-                && let Ok(meta) = fs::metadata(&full)
-            {
-                let mod_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                matches.push(json!({
-                    "folderId": folder.id,
-                    "folderLabel": folder.label,
-                    "relativePath": rel,
-                    "fileName": name,
-                    "sizeBytes": meta.len(),
-                    "modifiedAt": mod_secs,
-                    "matchType": mt,
-                    "snippet": snippet,
-                }));
+            } else if is_text_ext(&ext) || ext == "pdf" {
+                content_candidates.push(Candidate {
+                    folder_id: folder.id.clone(),
+                    folder_label: folder.label.clone(),
+                    full,
+                    rel,
+                    name,
+                    ext,
+                    size_bytes,
+                    mod_secs,
+                });
             }
         }
     }
 
+    // Pass 1: Instant filename/path search across all approved folders
     for folder in &cfg.approved_folders {
         if let Some(fid) = folder_filter
             && folder.id != fid
@@ -526,7 +540,7 @@ pub fn search_local_files(
             continue;
         }
         if let Ok(root_real) = fs::canonicalize(&folder.path) {
-            walk_dir(
+            collect_dir(
                 folder,
                 &root_real,
                 &root_real,
@@ -534,18 +548,65 @@ pub fn search_local_files(
                 &exts,
                 max_results,
                 &mut matches,
+                &mut content_candidates,
                 &mut scanned_files,
                 &mut skipped_unreadable_dirs,
             );
         }
     }
 
+    // Pass 2: Time-budgeted content search (fast text files first, then <=5MB PDFs)
+    let mut time_budget_reached = false;
+    if matches.len() < max_results {
+        content_candidates.sort_by_key(|c| (c.ext == "pdf", c.size_bytes));
+        for cand in content_candidates {
+            if matches.len() >= max_results {
+                break;
+            }
+            if started.elapsed() >= time_budget {
+                time_budget_reached = true;
+                break;
+            }
+            if cand.ext == "pdf" && cand.size_bytes > MAX_PDF_CONTENT_SCAN_BYTES {
+                skipped_large_pdfs += 1;
+                continue;
+            }
+            let text = extract_text_snippet(&cand.full, 65536);
+            let lower_text = text.to_ascii_lowercase();
+            if !lower_text.is_empty() && terms.iter().all(|t| lower_text.contains(t)) {
+                let mut snippet = String::new();
+                if let Some(idx) = lower_text.find(&terms[0]) {
+                    let start = idx.saturating_sub(60);
+                    let end = (start + 220).min(text.len());
+                    let safe_start = text.floor_char_boundary(start);
+                    let safe_end = text.ceil_char_boundary(end);
+                    snippet = text[safe_start..safe_end]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+                matches.push(json!({
+                    "folderId": cand.folder_id,
+                    "folderLabel": cand.folder_label,
+                    "relativePath": cand.rel,
+                    "fileName": cand.name,
+                    "sizeBytes": cand.size_bytes,
+                    "modifiedAt": cand.mod_secs,
+                    "matchType": "content",
+                    "snippet": snippet,
+                }));
+            }
+        }
+    }
+
     let max_scan_reached = scanned_files >= MAX_SCAN;
-    let truncated = max_scan_reached || matches.len() >= max_results;
+    let truncated = max_scan_reached || time_budget_reached || matches.len() >= max_results;
     Ok(json!({
         "matches": matches,
         "scannedFiles": scanned_files,
         "skippedUnreadableDirs": skipped_unreadable_dirs,
+        "skippedLargePdfs": skipped_large_pdfs,
+        "timeBudgetReached": time_budget_reached,
         "truncated": truncated,
         "maxScanReached": max_scan_reached,
         "nativePdfExtractor": true,
@@ -1127,6 +1188,11 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                     "No paired workspaces. Run `deskdive rayne pair <appUrl> <code>`.".into(),
                 );
             }
+            eprintln!(
+                "[deskdive-rayne] Connected to {} workspace(s) · watching {} approved folder(s) — ready for jobs.",
+                initial.connections.len(),
+                initial.approved_folders.len()
+            );
             let mut processed = 0usize;
             loop {
                 let fresh = load_config()?;
@@ -1153,6 +1219,11 @@ pub async fn dispatch(cmd: RayneCommand) -> Result<Value, Box<dyn Error + Send +
                     "No paired workspaces. Run `deskdive rayne pair <appUrl> <code>`.".into(),
                 );
             }
+            eprintln!(
+                "[deskdive-rayne] Connected to {} workspace(s) · watching {} approved folder(s) — ready for jobs.",
+                initial.connections.len(),
+                initial.approved_folders.len()
+            );
             let mut processed = 0usize;
             loop {
                 let fresh = load_config()?;
